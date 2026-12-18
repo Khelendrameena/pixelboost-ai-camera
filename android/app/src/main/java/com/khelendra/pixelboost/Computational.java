@@ -199,8 +199,88 @@ public class Computational {
         return new int[]{dx, dy}; // last level is full resolution
     }
 
+
+    // ---- v2.1 safety: never make the photo worse ----
+    // v2.0 bug (real Redmi selfie): bracket frames were edge-CLAMPED when
+    // shifted (horizontal streaks), burst accepted shifts up to w/6 and
+    // pixel diffs up to 64 (ghosting), and HDR masks let a misaligned dark
+    // frame paint hair onto the forehead (black blotches). All paths below
+    // are now strict, and any doubt falls back to the single reference frame.
+
+    /** {meanAbsLumaDiff, inlierFraction(diff<=18)} sampled, in-bounds only.
+     *  gain normalises a bracket frame's exposure before comparing. */
+    static double[] residual(int[] ref, int[] fr, int w, int h, int dx, int dy, double gain) {
+        long sum = 0; int n = 0, inl = 0;
+        int stride = Math.max(2, Math.min(w, h) / 240);
+        for (int y = stride; y < h - stride; y += stride) {
+            int fy = y + dy; if (fy < 0 || fy >= h) continue;
+            for (int x = stride; x < w - stride; x += stride) {
+                int fx = x + dx; if (fx < 0 || fx >= w) continue;
+                int d = Math.abs(luma(ref[y * w + x])
+                        - (int) Math.round(luma(fr[fy * w + fx]) * gain));
+                sum += d; n++; if (d <= 18) inl++;
+            }
+        }
+        if (n == 0) return new double[]{999, 0};
+        return new double[]{(double) sum / n, (double) inl / n};
+    }
+
+    static boolean frameAccepted(int[] sh, double[] r, boolean front, boolean night) {
+        int maxShift = front ? 16 : 24;
+        if (Math.abs(sh[0]) > maxShift || Math.abs(sh[1]) > maxShift) return false;
+        return night ? (r[1] >= 0.40 && r[0] <= 30) : (r[1] >= 0.52 && r[0] <= 23);
+    }
+
+    /** Fraction of sampled pixels whose mean channel diff vs ref exceeds thr. */
+    static double[] diffStats(int[] ref, int[] out, int w, int h, int thr) {
+        long sum = 0; int n = 0, bad = 0;
+        int stride = Math.max(2, Math.min(w, h) / 300);
+        for (int y = 0; y < h; y += stride) for (int x = 0; x < w; x += stride) {
+            int i = y * w + x, a = ref[i], b = out[i];
+            int d = (Math.abs(((a>>16)&255)-((b>>16)&255))
+                   + Math.abs(((a>>8)&255)-((b>>8)&255))
+                   + Math.abs((a&255)-(b&255))) / 3;
+            sum += d; n++; if (d > thr) bad++;
+        }
+        return new double[]{(double) sum / Math.max(1,n), (double) bad / Math.max(1,n)};
+    }
+
+    /** Strict robust merge of one accepted frame. Reference dominant (2.0),
+     *  weight -> 0 at diff 28, out-of-bounds contributes NOTHING (no clamp). */
+    static void mergeFrame(final int[] refPx, final int[] frPx, int w, int h,
+                           final int dx, final int dy,
+                           final float[] sr, final float[] sg, final float[] sb, final float[] sw) {
+        final float cutoff = 28f;
+        parallel(h, (y0, y1) -> {
+            for (int y = y0; y < y1; y++) {
+                int fy = y + dy;
+                if (fy < 0 || fy >= h) continue; // border: reference only
+                for (int x = 0; x < w; x++) {
+                    int fx = x + dx;
+                    if (fx < 0 || fx >= w) continue;
+                    int i = y * w + x;
+                    int c = frPx[fy * w + fx], r0 = refPx[i];
+                    float d = (Math.abs(((c>>16)&255)-((r0>>16)&255))
+                             + Math.abs(((c>>8)&255)-((r0>>8)&255))
+                             + Math.abs((c&255)-(r0&255))) / 3f;
+                    if (d >= cutoff) continue; // movement/edge: reference only
+                    float t = 1f - d / cutoff;
+                    float wt = 0.9f * t;
+                    sr[i] += ((c >> 16) & 255) * wt;
+                    sg[i] += ((c >> 8) & 255) * wt;
+                    sb[i] += (c & 255) * wt;
+                    sw[i] += wt;
+                }
+            }
+        });
+    }
+
     // ---------------- main fusion ----------------
     public static Result fuse(List<byte[]> frameBytes, Enhancer.Progress p) {
+        return fuse(frameBytes, p, false);
+    }
+
+    public static Result fuse(List<byte[]> frameBytes, Enhancer.Progress p, boolean frontCamera) {
         Result res = new Result();
         // Decode all at fusion size only long enough to measure brightness,
         // then keep JPEG bytes and re-decode one at a time (memory).
@@ -257,7 +337,7 @@ public class Computational {
         // ---- robust temporal merge (HDR+) ----
         int n = w * h;
         final float[] sr = new float[n], sg = new float[n], sb = new float[n], sw = new float[n];
-        final float refWeight = 1.4f; // anchor sharpness on the reference
+        final float refWeight = 2.0f; // anchor sharpness on the reference
         parallel(h, (y0, y1) -> {
             for (int i = y0 * w; i < y1 * w; i++) {
                 int c = refPx[i];
@@ -267,39 +347,35 @@ public class Computational {
                 sw[i] = refWeight;
             }
         });
-        float sigma = "Night".equals(res.scene) ? 28f : 20f;
-        int merged = 1;
+        boolean night = "Night".equals(res.scene);
+        // Pass 1: align + confidence-check every burst frame BEFORE merging.
+        List<Integer> goodIdx = new ArrayList<>();
+        List<int[]> goodShift = new ArrayList<>();
+        int dropped = 0;
         for (int bi = 1; bi < burst.size(); bi++) {
-            p.on(8 + (int) (38.0 * bi / Math.max(1, burst.size())),
-                    "Burst fusion: frame " + (bi + 1) + "/" + burst.size()
-                            + " align + merge (HDR+ style)…");
+            p.on(8 + (int) (16.0 * bi / Math.max(1, burst.size())),
+                    "Frame " + (bi + 1) + "/" + burst.size() + " check ho raha hai (movement?)…");
             int[] frPx = pixels(bmps.get(burst.get(bi)));
             int[] sh = align(refLevels, factors, frPx, w, h);
-            final int dx = sh[0], dy = sh[1];
-            if (Math.abs(dx) > w / 6 || Math.abs(dy) > h / 6) continue; // wild frame
-            parallel(h, (y0, y1) -> {
-                for (int y = y0; y < y1; y++) {
-                    int fy = y + dy;
-                    if (fy < 0 || fy >= h) continue;
-                    for (int x = 0; x < w; x++) {
-                        int fx = x + dx;
-                        if (fx < 0 || fx >= w) continue;
-                        int i = y * w + x;
-                        int c = frPx[fy * w + fx], r0 = refPx[i];
-                        int dr = ((c >> 16) & 255) - ((r0 >> 16) & 255);
-                        int dg = ((c >> 8) & 255) - ((r0 >> 8) & 255);
-                        int db = (c & 255) - (r0 & 255);
-                        float d = (Math.abs(dr) + Math.abs(dg) + Math.abs(db)) / 3f;
-                        if (d > 64) continue; // movement / occlusion: reject
-                        float wt = 1f / (1f + (d / sigma) * (d / sigma)); // robust Cauchy weight
-                        sr[i] += ((c >> 16) & 255) * wt;
-                        sg[i] += ((c >> 8) & 255) * wt;
-                        sb[i] += (c & 255) * wt;
-                        sw[i] += wt;
-                    }
-                }
-            });
-            merged++;
+            double[] r = residual(refPx, frPx, w, h, sh[0], sh[1], 1.0);
+            double[] r0 = residual(refPx, frPx, w, h, 0, 0, 1.0);
+            if (r[0] > r0[0] * 1.02 + 1) { sh = new int[]{0, 0}; r = r0; } // alignment must help
+            if (frameAccepted(sh, r, frontCamera, night)) {
+                goodIdx.add(burst.get(bi)); goodShift.add(sh);
+            } else dropped++;
+        }
+        int merged = 1;
+        String safetyNote = "";
+        if (goodIdx.size() + 1 < 3) {
+            safetyNote = "Movement zyada tha, isliye best single frame use kiya (photo kharab nahi hogi)";
+        } else {
+            for (int gi = 0; gi < goodIdx.size(); gi++) {
+                p.on(26 + (int) (20.0 * (gi + 1) / goodIdx.size()),
+                        "Safe burst merge: frame " + (gi + 2) + "/" + (goodIdx.size() + 1) + "…");
+                int[] frPx = pixels(bmps.get(goodIdx.get(gi)));
+                mergeFrame(refPx, frPx, w, h, goodShift.get(gi)[0], goodShift.get(gi)[1], sr, sg, sb, sw);
+                merged++;
+            }
         }
         final int[] mergedPx = new int[n];
         parallel(h, (y0, y1) -> {
@@ -310,44 +386,53 @@ public class Computational {
             }
         });
         int[] basePx = mergedPx;
+        // Post-fusion safety: a safe noise merge can only differ slightly
+        // from the reference. Anything wilder = artifact, throw it away.
+        if (merged > 1) {
+            double[] ds = diffStats(refPx, basePx, w, h, 35);
+            if (ds[1] > 0.02 || ds[0] > 12) {
+                basePx = refPx.clone(); merged = 1;
+                safetyNote = "Fusion safe nahi laga, isliye best single frame use kiya (photo kharab nahi hogi)";
+            }
+        }
 
-        // ---- Mertens exposure fusion ----
+        // ---- Mertens exposure fusion: back camera + backlit ONLY ----
+        // Front selfies never get HDR (subject always moves between the
+        // delayed bracket shots — that was the black-blotch bug).
         res.hdrUsed = false;
-        if (haveBracket) {
-            p.on(52, "HDR exposure fusion (-2 / 0 / +2 EV, Mertens 2007)…");
-            int[] darkPx = alignedPixels(bmps.get(darkI), refLevels, factors, w, h);
-            int[] brightPx = alignedPixels(bmps.get(brightI), refLevels, factors, w, h);
-            basePx = exposureFusion(new int[][]{basePx, darkPx, brightPx},
-                    new float[]{1.7f, 1.0f, 1.0f}, w, h);
-            res.hdrUsed = true;
+        if (haveBracket && !frontCamera && "Backlit".equals(res.scene) && merged > 1) {
+            p.on(52, "HDR check ho raha hai (safe hoga tabhi lagega)…");
+            int[] darkPx = pixels(bmps.get(darkI));
+            int[] brightPx = pixels(bmps.get(brightI));
+            int[] dSh = align(refLevels, factors, darkPx, w, h);
+            int[] bSh = align(refLevels, factors, brightPx, w, h);
+            double dGain = Math.max(1.0, Math.min(3.0, med / Math.max(1, means.get(darkI))));
+            double bGain = Math.max(0.33, Math.min(1.0, med / Math.max(1, means.get(brightI))));
+            boolean dOk = med - means.get(darkI) > 12 && Math.abs(dSh[0]) <= 16 && Math.abs(dSh[1]) <= 16
+                    && residual(refPx, darkPx, w, h, dSh[0], dSh[1], dGain)[1] >= 0.42;
+            boolean bOk = means.get(brightI) - med > 12 && Math.abs(bSh[0]) <= 16 && Math.abs(bSh[1]) <= 16
+                    && residual(refPx, brightPx, w, h, bSh[0], bSh[1], bGain)[1] >= 0.42;
+            if (dOk || bOk) {
+                int[] hdr = exposureFusionSafe(basePx,
+                        dOk ? darkPx : null, dSh, (float) dGain,
+                        bOk ? brightPx : null, bSh, (float) bGain, w, h);
+                double[] ds = diffStats(basePx, hdr, w, h, 70);
+                if (ds[1] <= 0.03) { basePx = hdr; res.hdrUsed = true; }
+                else safetyNote = (safetyNote.isEmpty() ? "" : safetyNote + " • ")
+                        + "HDR safe nahi laga, skip kar diya";
+            }
         }
         for (Bitmap b : bmps) if (b != res.reference) b.recycle();
 
         Bitmap fused = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         fused.setPixels(basePx, 0, w, 0, 0, w, h);
         res.fused = fused;
-        res.report = merged + " frames merge hue"
-                + (res.hdrUsed ? " + HDR bracket" : " (HDR bracket is phone par nahi mila, burst hi use hua)")
-                + " • Scene: " + res.scene;
+        res.report = (merged > 1 ? merged + " frames safe merge hue" : "Single best frame")
+                + (dropped > 0 ? " (" + dropped + " hilte hue frame reject)" : "")
+                + (res.hdrUsed ? " + HDR" : "")
+                + " • Scene: " + res.scene
+                + (safetyNote.isEmpty() ? "" : "\n" + safetyNote);
         return res;
-    }
-
-    static int[] alignedPixels(Bitmap bmp, int[][] refLevels, int[] factors, int w, int h) {
-        int[] px = pixels(bmp);
-        int[] sh = align(refLevels, factors, px, w, h);
-        int dx = sh[0], dy = sh[1];
-        if (dx == 0 && dy == 0) return px;
-        int[] out = new int[w * h];
-        parallel(h, (y0, y1) -> {
-            for (int y = y0; y < y1; y++) {
-                int fy = Math.max(0, Math.min(h - 1, y + dy));
-                for (int x = 0; x < w; x++) {
-                    int fx = Math.max(0, Math.min(w - 1, x + dx));
-                    out[y * w + x] = px[fy * w + fx];
-                }
-            }
-        });
-        return out;
     }
 
     static String detectScene(int[] px) {
@@ -364,70 +449,52 @@ public class Computational {
         return "Day";
     }
 
-    // ---- Mertens et al. 2007, blurred-weight simplification ----
-    static int[] exposureFusion(int[][] imgs, float[] bias, int w, int h) {
-        int f = 4, lw = w / f, lh = h / f, k = imgs.length;
-        float[][] weights = new float[k][];
-        // imgs[0]=merged base, [1]=dark (-EV), [2]=bright (+EV). Surgical
-        // masking on top of Mertens weights: the dark frame only earns
-        // weight where the base is near-clipped bright, the bright frame
-        // only where the base is crushed dark. Everywhere else the clean
-        // merged base wins — this avoids the washed-out look plain
-        // exposure fusion can give on already tone-mapped JPEGs.
-        int[] baseG = grayDown(imgs[0], w, h, f);
-        for (int j = 0; j < k; j++) {
-            int[] g = grayDown(imgs[j], w, h, f);
-            float[] wt = new float[lw * lh];
-            for (int y = 0; y < lh; y++) {
-                for (int x = 0; x < lw; x++) {
-                    int i = y * lw + x;
-                    int c = imgs[j][Math.min(h - 1, y * f + f / 2) * w + Math.min(w - 1, x * f + f / 2)];
-                    int r = (c >> 16) & 255, gg = (c >> 8) & 255, b = c & 255;
-                    // contrast: |Laplacian|
-                    int lap = 0;
-                    if (x > 0 && y > 0 && x < lw - 1 && y < lh - 1)
-                        lap = Math.abs(4 * g[i] - g[i - 1] - g[i + 1] - g[i - lw] - g[i + lw]);
-                    float contrast = lap / 255f + 0.02f;
-                    // saturation: std-dev of RGB
-                    float mean = (r + gg + b) / 3f;
-                    float sat = (float) Math.sqrt(((r - mean) * (r - mean)
-                            + (gg - mean) * (gg - mean) + (b - mean) * (b - mean)) / 3f) / 255f + 0.02f;
-                    // well-exposedness: Gaussian around mid-grey, per channel
-                    float we = 1f;
-                    int[] ch = {r, gg, b};
-                    for (int v : ch) {
-                        float d = v / 255f - 0.5f;
-                        we *= (float) Math.exp(-(d * d) / (2 * 0.2f * 0.2f));
-                    }
-                    float mask = 1f;
-                    if (j == 1) mask = Math.max(0f, Math.min(1f, (baseG[i] - 165) / 60f));
-                    else if (j == 2) mask = Math.max(0f, Math.min(1f, (95 - baseG[i]) / 60f));
-                    wt[i] = (float) (Math.pow(contrast, 1.0) * Math.pow(sat, 1.0)
-                            * Math.pow(we + 1e-6, 1.0)) * bias[j] * mask + 1e-7f;
-                }
-            }
-            weights[j] = boxBlur(wt, lw, lh, 7);
+    // ---- Mertens-style, surgical + sanity-checked (v2.1) ----
+    // Dark frame may only touch near-clipped highlights (base>200), bright
+    // only crushed shadows (base<55); contribution capped at 45%; a bracket
+    // pixel whose exposure-normalised value disagrees with the base by >45
+    // is rejected outright (misaligned hair over sky etc.); out-of-bounds
+    // contributes nothing — never edge-clamped.
+    static int[] exposureFusionSafe(int[] base, int[] dark, int[] dSh, float dGain,
+                                    int[] bright, int[] bSh, float bGain, int w, int h) {
+        int f = 4, lw = w / f, lh = h / f;
+        int[] baseG = grayDown(base, w, h, f);
+        float[] dMask = new float[lw * lh], bMask = new float[lw * lh];
+        for (int i = 0; i < baseG.length; i++) {
+            dMask[i] = Math.max(0f, Math.min(1f, (baseG[i] - 200) / 40f));
+            bMask[i] = Math.max(0f, Math.min(1f, (55 - baseG[i]) / 40f));
         }
-        int[] out = new int[w * h];
+        final float[] dM = boxBlur(dMask, lw, lh, 10), bM = boxBlur(bMask, lw, lh, 10);
+        int[] out = base.clone();
         parallel(h, (y0, y1) -> {
-            for (int y = y0; y < y1; y++) {
-                float fy = (float) y / f;
-                for (int x = 0; x < w; x++) {
-                    float fx = (float) x / f;
-                    float sr = 0, sg = 0, sb = 0, swt = 0;
-                    int i = y * w + x;
-                    for (int j = 0; j < k; j++) {
-                        float wt = bilinear(weights[j], lw, lh, fx, fy);
-                        int c = imgs[j][i];
-                        sr += ((c >> 16) & 255) * wt;
-                        sg += ((c >> 8) & 255) * wt;
-                        sb += (c & 255) * wt;
-                        swt += wt;
-                    }
-                    float inv = 1f / Math.max(1e-9f, swt);
-                    out[i] = 0xFF000000 | (Enhancer.clamp(sr * inv) << 16)
-                            | (Enhancer.clamp(sg * inv) << 8) | Enhancer.clamp(sb * inv);
+            for (int y = y0; y < y1; y++) for (int x = 0; x < w; x++) {
+                int i = y * w + x, c0 = base[i];
+                float r = (c0 >> 16) & 255, g = (c0 >> 8) & 255, b = c0 & 255;
+                // each bracket: {frame, dx, dy, gain, maskWeight}
+                for (int k = 0; k < 2; k++) {
+                    int[] fr = k == 0 ? dark : bright;
+                    if (fr == null) continue;
+                    int dx = (k == 0 ? dSh : bSh)[0], dy = (k == 0 ? dSh : bSh)[1];
+                    int fx = x + dx, fy = y + dy;
+                    if (fx < 0 || fx >= w || fy < 0 || fy >= h) continue;
+                    float mask = bilinear(k == 0 ? dM : bM, lw, lh, (float) x / f, (float) y / f);
+                    if (mask <= 0.02f) continue;
+                    int c = fr[fy * w + fx];
+                    float gain = k == 0 ? dGain : bGain;
+                    // sanity: normalised bracket must roughly agree with base,
+                    // except where base itself is clipped/crushed
+                    int bl = luma(c0);
+                    float norm = luma(c) * gain;
+                    boolean clipped = k == 0 ? bl > 235 : bl < 20;
+                    if (!clipped && Math.abs(norm - bl) > 45) continue;
+                    if (clipped && Math.abs(norm - bl) > 110) continue;
+                    float wt = Math.min(0.45f, mask * 0.45f);
+                    r += (((c >> 16) & 255) - r) * wt;
+                    g += (((c >> 8) & 255) - g) * wt;
+                    b += ((c & 255) - b) * wt;
                 }
+                out[i] = 0xFF000000 | (Enhancer.clamp(r) << 16)
+                        | (Enhancer.clamp(g) << 8) | Enhancer.clamp(b);
             }
         });
         return out;
@@ -498,9 +565,9 @@ public class Computational {
             }
         }
         meanB /= base.length;
-        final float compression = "Backlit".equals(scene) ? 0.55f
-                : "Night".equals(scene) ? 0.62f : 0.72f;
-        final float lift = (float) Math.max(0, Math.min(0.8, (6.3 - meanB) * 0.28));
+        final float compression = "Backlit".equals(scene) ? 0.68f
+                : "Night".equals(scene) ? 0.72f : 0.82f;
+        final float lift = (float) Math.max(0, Math.min(0.45, (6.3 - meanB) * 0.20));
         final double mB = meanB;
         parallel(h, (y0, y1) -> {
             for (int y = y0; y < y1; y++) {
@@ -512,9 +579,9 @@ public class Computational {
                     float b = bilinear(base, lw, lh, (float) x / f, (float) y / f);
                     float detail = logL - b;
                     float b2 = (float) (mB + (b - mB) * compression + lift);
-                    float logOut = b2 + detail * 1.12f;
+                    float logOut = b2 + detail * 1.04f;
                     float gain = (float) Math.pow(2, logOut - logL);
-                    gain = Math.max(0.62f, Math.min(2.1f, gain));
+                    gain = Math.max(0.78f, Math.min(1.6f, gain));
                     gain = 1 + (gain - 1) * Math.min(1f, strength);
                     px[i] = 0xFF000000
                             | (Enhancer.clamp(((c >> 16) & 255) * gain) << 16)
@@ -531,7 +598,7 @@ public class Computational {
         final int[] lut = new int[256];
         for (int i = 0; i < 256; i++) {
             double x = i / 255.0;
-            double y = x + 0.055 * s * Math.sin(2 * Math.PI * (x - 0.5)); // mild S-curve
+            double y = x + 0.035 * s * Math.sin(2 * Math.PI * (x - 0.5)); // mild S-curve
             if (y > 0.80) y = 0.80 + (y - 0.80) * 0.82;                    // highlight rolloff
             lut[i] = Enhancer.clamp((float) (y * 255));
         }
@@ -545,7 +612,7 @@ public class Computational {
                 float mx = Math.max(r, Math.max(g, b));
                 boolean skin = r > 90 && g > 35 && b > 18 && r > g && r > b
                         && (r - g) > 12 && (r - b) < 130;
-                float vib = 0.26f * s * (1f - Math.min(1f, (mx - avg) / 128f));
+                float vib = 0.18f * s * (1f - Math.min(1f, (mx - avg) / 128f));
                 if (skin) vib *= 0.30f; // protect skin tones
                 r += (r - avg) * vib; g += (g - avg) * vib; b += (b - avg) * vib;
                 // subtle split tone: teal shadows, warm highlights
@@ -571,12 +638,12 @@ public class Computational {
                 if (Math.abs(dr) < 3) dr = 0; // coring: don't amplify leftover noise
                 if (Math.abs(dg) < 3) dg = 0;
                 if (Math.abs(db) < 3) db = 0;
-                px[i] = 0xFF000000 | (Enhancer.clamp(r + dr * 0.30f * strength) << 16)
-                        | (Enhancer.clamp(g + dg * 0.30f * strength) << 8)
-                        | Enhancer.clamp(b + db * 0.30f * strength);
+                px[i] = 0xFF000000 | (Enhancer.clamp(r + dr * 0.18f * strength) << 16)
+                        | (Enhancer.clamp(g + dg * 0.18f * strength) << 8)
+                        | Enhancer.clamp(b + db * 0.18f * strength);
             }
         });
-        return Enhancer.sharpen(px, w, h, 0.85f * strength);
+        return Enhancer.sharpen(px, w, h, 0.50f * strength);
     }
 
     /** Tone + colour + detail + optional upscale, from a fused (or single) base. */
@@ -584,7 +651,8 @@ public class Computational {
                                 int scale, Enhancer.Progress p, int startPct) {
         int w = base.getWidth(), h = base.getHeight();
         int[] px = pixels(base);
-        p.on(startPct, "Local tone mapping (shadows upar, sky bacha kar)…");
+        p.on(startPct, "Noise saaf + local tone mapping…");
+        px = Enhancer.bilateral(px, w, h, mode == Enhancer.NIGHT ? 0.65f : 0.42f);
         localToneMap(px, w, h, mode == Enhancer.NIGHT ? "Night" : scene, strength);
         p.on(startPct + 12, "iPhone-style color science…");
         colorScience(px, w, h, strength);

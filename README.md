@@ -64,3 +64,18 @@ segmentation it looks bad, so quality won over feature count.
 
 Fallbacks: if burst/bracket capture fails on a device, partial frames
 still fuse; worst case it falls back to a single photo.
+
+## v2.1 — safety fix (real-device selfie artifacts)
+v2.0 on a real Redmi front-camera selfie produced streaks, ghosting and
+black blotches. Root causes: HDR bracket frames were edge-clamped when
+shifted, burst accepted huge shifts and pixel diffs up to 64, and delayed
+bracket shots let the subject move so misaligned hair was painted onto the
+forehead. v2.1: front camera = 4 fast frames, no HDR bracket; strict frame
+acceptance (shift, residual, inliers); per-pixel merge weight reaches zero
+at diff 28 with the reference dominant; borders are reference-only (never
+clamped); HDR only for back-camera backlit scenes, with alignment, exposure
+and per-pixel sanity checks and a 45% contribution cap; post-fusion safety
+check discards any suspicious fusion in favour of the best single frame;
+gentler tone/colour/detail. Synthetic tests: moving subject 0% bad pixels,
+borders identical to reference, hair-blob bracket rejected, static noise
+RMSE 11.99 -> 9.67 before denoise.

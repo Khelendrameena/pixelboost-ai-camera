@@ -82,7 +82,7 @@ public class MainActivity extends Activity {
     private HandlerThread camThread;
     private Handler camHandler;
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private boolean front = false, flashOn = false;
+    private boolean front = false, flashOn = false, capturingFront = false;
     private int timerSec = 0, sensorOrientation = 90;
     private Size previewSize;
 
@@ -156,15 +156,15 @@ public class MainActivity extends Activity {
         });
 
         LinearLayout row0 = new LinearLayout(this);
-        Button ipB = btn("📱 iPhone Mode: ON (8 frames)");
+        Button ipB = btn("📱 iPhone Mode: ON (safe merge)");
         Button engB = btn("🔬 Engineering");
         row0.addView(ipB); row0.addView(engB);
         cameraScreen.addView(row0);
         ipB.setOnClickListener(v -> {
             iphoneMode = !iphoneMode;
-            ipB.setText(iphoneMode ? "📱 iPhone Mode: ON (8 frames)" : "📷 Single photo mode");
+            ipB.setText(iphoneMode ? "📱 iPhone Mode: ON (safe merge)" : "📷 Single photo mode");
             status.setText(iphoneMode
-                    ? "iPhone Mode: 8 frames lekar merge karega — click ke baad haath steady rakhna, kuch second lagenge"
+                    ? "iPhone Mode: safe frames lekar merge karega, hilte frame reject honge — click ke baad haath steady rakhna, kuch second lagenge"
                     : "Single mode: ek photo, phir enhance");
         });
         engB.setOnClickListener(v -> showEngineering());
@@ -206,7 +206,7 @@ public class MainActivity extends Activity {
             i.setType("image/*");
             startActivityForResult(i, 7);
         });
-        status = label("iPhone Mode ON hai: 8 frames merge honge (HDR+ style). Click ke baad haath steady rakho. Chehra/scene real hi rahenge.",
+        status = label("iPhone Mode ON hai: safe merge hoga, hilte frame reject honge. Click ke baad haath steady rakho. Chehra/scene real hi rahenge.",
                 13, 0xFFB0BEC5);
         cameraScreen.addView(status);
 
@@ -603,11 +603,15 @@ public class MainActivity extends Activity {
     private void captureComputational() {
         try {
             capturing = true;
+            capturingFront = front;
             synchronized (frameBytes) { frameBytes.clear(); }
-            expectedFrames = 8;
-            status.setText("8 frames le raha hai — haath steady rakho! 📸");
+            // v2.1: selfie = 4 fast frames, NO delayed HDR bracket (the
+            // bracket delay let the subject move = ghosting/blotches).
+            final int burstCount = capturingFront ? 4 : 6;
+            expectedFrames = capturingFront ? 4 : 8;
+            status.setText(expectedFrames + " frames le raha hai — haath steady rakho! 📸");
             List<CaptureRequest> burst = new ArrayList<>();
-            for (int i = 0; i < 6; i++) {
+            for (int i = 0; i < burstCount; i++) {
                 CaptureRequest.Builder b = stillBuilder();
                 b.set(CaptureRequest.CONTROL_AE_LOCK, true);
                 burst.add(b.build());
@@ -617,6 +621,12 @@ public class MainActivity extends Activity {
             session.captureBurst(burst, new CameraCaptureSession.CaptureCallback() {
                 @Override
                 public void onCaptureSequenceCompleted(CameraCaptureSession s, int id, long f) {
+                    if (capturingFront) {
+                        // JPEGs can land a moment after the sequence ends
+                        ui.postDelayed(() -> checkFramesComplete(false), 600);
+                        ui.postDelayed(() -> checkFramesComplete(true), 4000);
+                        return;
+                    }
                     bracketStep(darkComp, () -> bracketStep(brightComp, () -> {
                         setPreviewComp(0);
                         checkFramesComplete(false);
@@ -693,7 +703,7 @@ public class MainActivity extends Activity {
                     progress.setProgress(pct);
                     stageText.setText(pct + "% — " + stage);
                 });
-                Computational.Result r = Computational.fuse(frames, prog);
+                Computational.Result r = Computational.fuse(frames, prog, capturingFront);
                 if (r == null) throw new Exception("frames decode nahi hue");
                 ui.post(() -> {
                     original = r.reference;
