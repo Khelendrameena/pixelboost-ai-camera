@@ -2,6 +2,7 @@ package com.khelendra.pixelboost;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
@@ -25,6 +26,7 @@ import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.ExifInterface;
 import android.media.Image;
@@ -37,6 +39,8 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
 import android.provider.MediaStore;
+import android.util.Range;
+import android.util.Rational;
 import android.util.Size;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -56,7 +60,9 @@ import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
 
 public class MainActivity extends Activity {
@@ -85,6 +91,13 @@ public class MainActivity extends Activity {
     private int mode = Enhancer.AUTO, scale = 2;
     private final String[] modeNames = {"Auto", "Portrait", "Night", "Detail"};
     private boolean busy = false;
+    // v2 computational photography
+    private boolean iphoneMode = true, capturing = false;
+    private final List<byte[]> frameBytes = new ArrayList<>();
+    private int expectedFrames = 0, darkComp = -6, brightComp = 6;
+    private Surface previewSurface;
+    private Bitmap fusedBase;
+    private String fusedScene = "Day", fusedReport = "";
 
     @Override
     protected void onCreate(Bundle s) {
@@ -142,6 +155,20 @@ public class MainActivity extends Activity {
             return true;
         });
 
+        LinearLayout row0 = new LinearLayout(this);
+        Button ipB = btn("📱 iPhone Mode: ON (8 frames)");
+        Button engB = btn("🔬 Engineering");
+        row0.addView(ipB); row0.addView(engB);
+        cameraScreen.addView(row0);
+        ipB.setOnClickListener(v -> {
+            iphoneMode = !iphoneMode;
+            ipB.setText(iphoneMode ? "📱 iPhone Mode: ON (8 frames)" : "📷 Single photo mode");
+            status.setText(iphoneMode
+                    ? "iPhone Mode: 8 frames lekar merge karega — click ke baad haath steady rakhna, kuch second lagenge"
+                    : "Single mode: ek photo, phir enhance");
+        });
+        engB.setOnClickListener(v -> showEngineering());
+
         LinearLayout row1 = new LinearLayout(this);
         Button poseB = btn("🧍 Pose");
         Button gridB = btn("▦ Grid");
@@ -179,7 +206,7 @@ public class MainActivity extends Activity {
             i.setType("image/*");
             startActivityForResult(i, 7);
         });
-        status = label("Photo kheecho — phir AI enhance karega. Chehra aur scene bilkul real rahenge, kuch badlega nahi.",
+        status = label("iPhone Mode ON hai: 8 frames merge honge (HDR+ style). Click ke baad haath steady rakho. Chehra/scene real hi rahenge.",
                 13, 0xFFB0BEC5);
         cameraScreen.addView(status);
 
@@ -275,7 +302,7 @@ public class MainActivity extends Activity {
     }
 
     private void showEdit(Bitmap bmp) {
-        original = bmp; enhanced = null; savedUri = null;
+        original = bmp; enhanced = null; savedUri = null; fusedBase = null; fusedReport = "";
         compare.before = bmp; compare.after = null; compare.split = 0.5f;
         compare.invalidate();
         info.setText(String.format(Locale.US, "Original: %d × %d  (%.1f MP) — Enhance dabao",
@@ -296,11 +323,14 @@ public class MainActivity extends Activity {
         final Bitmap src = original;
         new Thread(() -> {
             try {
-                Bitmap out = Enhancer.enhance(src, mode, strength, scale, (pct, stage) ->
+                Enhancer.Progress prog = (pct, stage) ->
                         ui.post(() -> {
                             progress.setProgress(pct);
                             stageText.setText(pct + "% — " + stage);
-                        }));
+                        });
+                Bitmap out = fusedBase != null
+                        ? Computational.finish(fusedBase, fusedScene, mode, strength, scale, prog, 60)
+                        : Enhancer.enhance(src, mode, strength, scale, prog);
                 ui.post(() -> {
                     busy = false;
                     enhanced = out; savedUri = null;
@@ -428,10 +458,19 @@ public class MainActivity extends Activity {
             Integer so = chars.get(CameraCharacteristics.SENSOR_ORIENTATION);
             sensorOrientation = so != null ? so : 90;
             StreamConfigurationMap map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-            Size jpeg = chooseSize(map.getOutputSizes(ImageFormat.JPEG), 4032);
+            Size jpeg = chooseSize(map.getOutputSizes(ImageFormat.JPEG), 3264);
+            try {
+                Range<Integer> rng = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
+                Rational step = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+                if (rng != null && step != null && step.floatValue() > 0) {
+                    int twoEv = Math.round(2f / step.floatValue());
+                    darkComp = Math.max(rng.getLower(), -twoEv);
+                    brightComp = Math.min(rng.getUpper(), twoEv);
+                }
+            } catch (Exception ignored) {}
             previewSize = chooseSize(map.getOutputSizes(SurfaceTexture.class), 1920);
             imageReader = ImageReader.newInstance(jpeg.getWidth(), jpeg.getHeight(),
-                    ImageFormat.JPEG, 2);
+                    ImageFormat.JPEG, 10);
             imageReader.setOnImageAvailableListener(r -> {
                 Image img = r.acquireLatestImage();
                 if (img == null) return;
@@ -439,6 +478,13 @@ public class MainActivity extends Activity {
                 byte[] bytes = new byte[buf.remaining()];
                 buf.get(bytes);
                 img.close();
+                if (capturing) {
+                    synchronized (frameBytes) { frameBytes.add(bytes); }
+                    ui.post(() -> status.setText("Frames: " + frameBytes.size() + "/" + expectedFrames
+                            + " — haath steady rakho…"));
+                    checkFramesComplete(false);
+                    return;
+                }
                 Bitmap bmp = decodeRotated(bytes);
                 if (bmp != null) ui.post(() -> showEdit(bmp));
             }, camHandler);
@@ -474,6 +520,7 @@ public class MainActivity extends Activity {
             SurfaceTexture tex = preview.getSurfaceTexture();
             tex.setDefaultBufferSize(previewSize.getWidth(), previewSize.getHeight());
             Surface surface = new Surface(tex);
+            previewSurface = surface;
             camera.createCaptureSession(Arrays.asList(surface, imageReader.getSurface()),
                     new CameraCaptureSession.StateCallback() {
                         public void onConfigured(CameraCaptureSession s) {
@@ -524,6 +571,180 @@ public class MainActivity extends Activity {
     }
 
     private void capture() {
+        if (iphoneMode && !flashOn) { captureComputational(); return; }
+        captureSingle();
+    }
+
+    private CaptureRequest.Builder stillBuilder() throws CameraAccessException {
+        CaptureRequest.Builder b = camera.createCaptureRequest(
+                CameraDevice.TEMPLATE_STILL_CAPTURE);
+        b.addTarget(imageReader.getSurface());
+        b.set(CaptureRequest.CONTROL_AF_MODE,
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+        b.set(CaptureRequest.JPEG_QUALITY, (byte) 97);
+        b.set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation % 360);
+        return b;
+    }
+
+    private void setPreviewComp(int comp) {
+        try {
+            CaptureRequest.Builder b = camera.createCaptureRequest(
+                    CameraDevice.TEMPLATE_PREVIEW);
+            b.addTarget(previewSurface);
+            b.set(CaptureRequest.CONTROL_AF_MODE,
+                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+            b.set(CaptureRequest.CONTROL_AE_LOCK, false);
+            b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, comp);
+            session.setRepeatingRequest(b.build(), null, camHandler);
+        } catch (Exception ignored) {}
+    }
+
+    /** 6 same-exposure burst frames, then -2EV and +2EV bracket frames. */
+    private void captureComputational() {
+        try {
+            capturing = true;
+            synchronized (frameBytes) { frameBytes.clear(); }
+            expectedFrames = 8;
+            status.setText("8 frames le raha hai — haath steady rakho! 📸");
+            List<CaptureRequest> burst = new ArrayList<>();
+            for (int i = 0; i < 6; i++) {
+                CaptureRequest.Builder b = stillBuilder();
+                b.set(CaptureRequest.CONTROL_AE_LOCK, true);
+                burst.add(b.build());
+            }
+            // Safety: proceed with whatever arrived after 15s
+            ui.postDelayed(() -> checkFramesComplete(true), 15000);
+            session.captureBurst(burst, new CameraCaptureSession.CaptureCallback() {
+                @Override
+                public void onCaptureSequenceCompleted(CameraCaptureSession s, int id, long f) {
+                    bracketStep(darkComp, () -> bracketStep(brightComp, () -> {
+                        setPreviewComp(0);
+                        checkFramesComplete(false);
+                    }));
+                }
+                @Override
+                public void onCaptureFailed(CameraCaptureSession s, CaptureRequest r,
+                        android.hardware.camera2.CaptureFailure fail) {
+                    // keep going; timeout / partial frames still fuse
+                }
+            }, camHandler);
+        } catch (Exception e) {
+            capturing = false;
+            status.setText("Burst nahi hua (" + e.getMessage() + ") — single photo le raha hai");
+            captureSingle();
+        }
+    }
+
+    private void bracketStep(int comp, Runnable next) {
+        setPreviewComp(comp);
+        // Give auto-exposure a moment to actually apply the compensation
+        camHandler.postDelayed(() -> {
+            try {
+                CaptureRequest.Builder b = stillBuilder();
+                b.set(CaptureRequest.CONTROL_AE_LOCK, false);
+                b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, comp);
+                session.capture(b.build(), new CameraCaptureSession.CaptureCallback() {
+                    @Override
+                    public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest r,
+                            TotalCaptureResult res) { next.run(); }
+                    @Override
+                    public void onCaptureFailed(CameraCaptureSession s, CaptureRequest r,
+                            android.hardware.camera2.CaptureFailure fail) { next.run(); }
+                }, camHandler);
+            } catch (Exception e) { next.run(); }
+        }, 450);
+    }
+
+    private void checkFramesComplete(boolean timeout) {
+        if (!capturing) return;
+        int n;
+        synchronized (frameBytes) { n = frameBytes.size(); }
+        if (n >= expectedFrames || (timeout && n >= 2)) {
+            capturing = false;
+            List<byte[]> frames;
+            synchronized (frameBytes) { frames = new ArrayList<>(frameBytes); frameBytes.clear(); }
+            ui.post(() -> processFrames(frames));
+        } else if (timeout) {
+            capturing = false;
+            ui.post(() -> {
+                status.setText("Frames nahi aaye — single photo try karo");
+                if (n == 1) {
+                    Bitmap bmp = decodeRotated(frameBytes.get(0));
+                    frameBytes.clear();
+                    if (bmp != null) showEdit(bmp);
+                }
+            });
+        }
+    }
+
+    private void processFrames(List<byte[]> frames) {
+        if (busy) return;
+        busy = true;
+        cameraScreen.setVisibility(View.GONE);
+        editScroll.setVisibility(View.VISIBLE);
+        progress.setVisibility(View.VISIBLE);
+        progress.setProgress(0);
+        stageText.setText("Computational photography shuru…");
+        info.setText(frames.size() + " frames mile — merge ho rahe hain, kuch second lagenge");
+        final float strength = 0.3f + strengthBar.getProgress() / 100f * 0.9f;
+        new Thread(() -> {
+            try {
+                Enhancer.Progress prog = (pct, stage) -> ui.post(() -> {
+                    progress.setProgress(pct);
+                    stageText.setText(pct + "% — " + stage);
+                });
+                Computational.Result r = Computational.fuse(frames, prog);
+                if (r == null) throw new Exception("frames decode nahi hue");
+                ui.post(() -> {
+                    original = r.reference;
+                    compare.before = r.reference; compare.after = null; compare.invalidate();
+                });
+                Bitmap out = Computational.finish(r.fused, r.scene, mode, strength, 1, prog, 62);
+                ui.post(() -> {
+                    busy = false;
+                    fusedBase = r.fused; fusedScene = r.scene; fusedReport = r.report;
+                    enhanced = out; savedUri = null;
+                    compare.after = out; compare.invalidate();
+                    info.setText(r.report + "\n"
+                            + String.format(Locale.US, "Single frame: %d × %d  →  Fused: %d × %d\n",
+                                    r.reference.getWidth(), r.reference.getHeight(),
+                                    out.getWidth(), out.getHeight())
+                            + "Ungli ghumakar before/after dekho. Zyada pixels chahiye to Pixels 2x karke Enhance dabao.");
+                });
+            } catch (OutOfMemoryError e) {
+                ui.post(() -> {
+                    busy = false; progress.setVisibility(View.GONE);
+                    stageText.setText("Memory kam pad gayi — Single mode me photo lo, ya apps band karke try karo.");
+                });
+            } catch (Exception e) {
+                ui.post(() -> {
+                    busy = false; progress.setVisibility(View.GONE);
+                    stageText.setText("Fusion error: " + e.getMessage() + " — Single mode try karo");
+                });
+            }
+        }).start();
+    }
+
+    private void showEngineering() {
+        new AlertDialog.Builder(this)
+                .setTitle("🔬 Engineering — asal research papers")
+                .setMessage("Ye wahi techniques hain jo iPhone/Pixel use karte hain, tumhare phone par:\n\n"
+                        + "1. BURST FUSION (Google HDR+, Hasinoff et al. 2016)\n"
+                        + "6 frames align karke robust merge — noise takreeban aadha se kam, detail zyada. Hilti cheezein reject hoti hain.\n\n"
+                        + "2. EXPOSURE FUSION (Mertens et al. 2007)\n"
+                        + "Dark (-2EV) + bright (+2EV) frame — aasman bhi bachega, andhera hissa bhi dikhega.\n\n"
+                        + "3. LOCAL TONE MAPPING (Durand & Dorsey 2002)\n"
+                        + "Bilateral filter se shadows upar, highlights safe — iPhone wala balanced look.\n\n"
+                        + "4. COLOR SCIENCE\n"
+                        + "S-curve, warm tones, skin-safe vibrance, highlight rolloff.\n\n"
+                        + "Sach baat: sensor aur lens tumhare phone ke hi hain — chhota sensor literally iPhone nahi ban sakta. "
+                        + "Lekin noise, dynamic range aur color me ye single photo se bahut aage hai. "
+                        + "Haath steady rakhoge to result sabse best aayega; hilti hui scene me fusion kam kaam karega.")
+                .setPositiveButton("Samajh gaya", null)
+                .show();
+    }
+
+    private void captureSingle() {
         try {
             CaptureRequest.Builder b = camera.createCaptureRequest(
                     CameraDevice.TEMPLATE_STILL_CAPTURE);

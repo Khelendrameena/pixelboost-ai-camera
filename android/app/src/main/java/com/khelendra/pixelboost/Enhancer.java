@@ -49,6 +49,11 @@ public class Enhancer {
         float vib = (mode == DETAIL ? 0.10f : 0.22f) * strength;
         clarityVibrance(px, blurBig, clarity, vib);
         blurBig = null;
+        // v2: same local tone mapping + colour science as iPhone Mode,
+        // so single/gallery photos also get the flagship look.
+        p.on(52, "Local tone mapping + color science…");
+        Computational.localToneMap(px, w, h, Computational.detectScene(px), strength * 0.85f);
+        Computational.colorScience(px, w, h, strength);
 
         if (mode == PORTRAIT) {
             p.on(60, "Skin halki si smooth (real hi rahegi)…");

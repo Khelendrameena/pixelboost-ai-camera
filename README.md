@@ -1,15 +1,66 @@
-# PixelBoost AI Camera
+# PixelBoost AI Camera v2.0 — Computational Photography
 
-Native Android camera with real on-device photo enhancement. Offline, no APIs.
+Native Android camera that implements the actual published computational
+photography techniques behind flagship phone cameras, simplified to run
+on-device in plain Java. Offline, no APIs, no ML model, no generative AI —
+the person and scene stay exactly real.
 
-- Camera2 preview, front/back, flash, tap refocus, 3s/10s timer, gallery pick
-- Pose guides (standing/casual/closeup/group), rule-of-thirds grid, level indicator
-- Enhancement: edge-preserving denoise, auto white balance + histogram stretch,
-  clarity + vibrance, gentle skin smoothing (Portrait), unsharp detail,
-  1x/2x/3x upscale (capped ~16MP) + final detail pass, visible progress
-- Modes: Auto / Portrait / Night / Detail, strength slider
+## iPhone Mode (default)
+
+One click captures **8 frames**: 6 same-exposure burst frames + a dark
+(-2 EV) and bright (+2 EV) bracket frame. Then:
+
+1. **Burst fusion — Hasinoff et al., "Burst Photography for High Dynamic
+   Range and Low-Light Imaging on Mobile Cameras" (Google HDR+, SIGGRAPH
+   Asia 2016).** Frames are aligned to a reference (coarse-to-fine pyramid
+   translation search, SAD) and merged with robust per-pixel weights:
+   moving/misaligned pixels are rejected, agreeing pixels are averaged.
+   Averaging cuts random noise substantially — this is the biggest
+   quality jump, and is basically what HDR+ / Apple Deep Fusion do.
+   *Simplifications:* global translation instead of tile alignment, JPEG
+   instead of RAW, per-pixel robust weights instead of tile DFT weights.
+2. **Exposure fusion — Mertens, Kautz & Van Reeth, "Exposure Fusion"
+   (Pacific Graphics 2007).** Contrast / saturation / well-exposedness
+   weight maps blend the bracket frames into the merged base, surgically
+   masked so the dark frame only rescues clipped highlights and the
+   bright frame only lifts crushed shadows. *Simplification:* blurred
+   low-resolution weight maps instead of a full Laplacian pyramid.
+3. **Local tone mapping — Durand & Dorsey, "Fast Bilateral Filtering for
+   the Display of High-Dynamic-Range Images" (SIGGRAPH 2002).**
+   Log-luminance split into bilateral base + detail; base contrast
+   compressed (shadows up, highlights protected), detail kept.
+4. **Colour science ("iPhone look"):** mild S-curve, highlight soft-knee
+   rolloff, warm bias, vibrance with skin-tone protection, subtle
+   teal-shadow/warm-highlight split tone. Taste, not a paper — Apple does
+   not publish its colour pipeline.
+5. **Detail recovery:** multi-scale unsharp with noise coring, safe
+   because the merged frame is clean. True handheld multi-frame
+   super-resolution (Wronski et al. 2019, sub-pixel drizzle) is *not*
+   done: at these resolutions it needs hundreds of MB and minutes in
+   Java, and with JPEG input the gain over merge+detail is small.
+6. **Scene detection** (Day / Night / Backlit from the histogram) tunes
+   merge sigma and tone compression automatically.
+
+Synthetic tests (Linux): alignment recovered a known shift exactly;
+6-frame robust merge cut noise RMSE 14.1 → 9.1; exposure fusion lifted
+shadows 30 → 48 and pulled highlights 195 → 188 while keeping midtones
+at noise level. These are synthetic numbers, not phone benchmarks.
+
+**Honest limit:** the sensor and lens are still the phone's. A small
+sensor with a cheap lens cannot literally become an iPhone — but noise,
+dynamic range and colour get much closer than any single-frame filter.
+Steady hands matter; fast-moving scenes fuse less. Processing takes
+several seconds (progress shown). No fake portrait bokeh: without real
+segmentation it looks bad, so quality won over feature count.
+
+## Also included (v1)
+
+- Camera2 preview, front/back, flash, tap refocus, 3s/10s timer, gallery
+- Pose guides, rule-of-thirds grid, level indicator
+- Single/gallery enhance (denoise, tone, colour science, 1x/2x/3x upscale)
+- Modes Auto / Portrait / Night / Detail, strength slider
 - Before/after slider, save to Pictures/PixelBoost, share
+- 🔬 Engineering screen in-app explaining the papers
 
-Honest limit: this is real image processing, not a generative model. It improves
-sharpness, light and colour and adds interpolated pixels; it cannot invent true
-detail a weak camera never captured. The person and scene stay exactly real.
+Fallbacks: if burst/bracket capture fails on a device, partial frames
+still fuse; worst case it falls back to a single photo.
