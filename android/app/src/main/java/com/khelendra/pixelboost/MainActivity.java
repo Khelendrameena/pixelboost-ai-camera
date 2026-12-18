@@ -74,7 +74,7 @@ public class MainActivity extends Activity {
     private CompareView compare;
     private ProgressBar progress;
     private SeekBar strengthBar;
-    private Button enhanceBtn;
+    private Button enhanceBtn, hdEditB;
 
     private CameraDevice camera;
     private CameraCaptureSession session;
@@ -92,7 +92,7 @@ public class MainActivity extends Activity {
     private final String[] modeNames = {"Auto", "Portrait", "Night", "Detail"};
     private boolean busy = false;
     // v2 computational photography
-    private boolean iphoneMode = true, capturing = false;
+    private boolean iphoneMode = true, capturing = false, hdMode = true;
     private final List<byte[]> frameBytes = new ArrayList<>();
     private int expectedFrames = 0, darkComp = -6, brightComp = 6;
     private Surface previewSurface;
@@ -159,6 +159,14 @@ public class MainActivity extends Activity {
         Button ipB = btn("📱 iPhone Mode: ON (safe merge)");
         Button engB = btn("🔬 Engineering");
         row0.addView(ipB); row0.addView(engB);
+        Button hdB = btn("💎 HD Mode: ON — noise-free + sharp (10-30 sec lagega)");
+        cameraScreen.addView(hdB);
+        hdB.setOnClickListener(v -> {
+            hdMode = !hdMode;
+            hdB.setText(hdMode ? "💎 HD Mode: ON — noise-free + sharp (10-30 sec lagega)"
+                    : "HD Mode: OFF (fast, halka enhance)");
+            if (hdEditB != null) hdEditB.setText(hdMode ? "💎 HD: ON" : "HD: OFF");
+        });
         cameraScreen.addView(row0);
         ipB.setOnClickListener(v -> {
             iphoneMode = !iphoneMode;
@@ -206,7 +214,7 @@ public class MainActivity extends Activity {
             i.setType("image/*");
             startActivityForResult(i, 7);
         });
-        status = label("iPhone Mode ON hai: safe merge hoga, hilte frame reject honge. Click ke baad haath steady rakho. Chehra/scene real hi rahenge.",
+        status = label("iPhone Mode + HD Mode ON: safe merge, phir noise-free sharp HD. Click ke baad haath steady rakho, HD me 10-30 sec lag sakte hain, progress dikhega. Chehra/scene real hi rahenge.",
                 13, 0xFFB0BEC5);
         cameraScreen.addView(status);
 
@@ -236,8 +244,13 @@ public class MainActivity extends Activity {
 
         LinearLayout row3 = new LinearLayout(this);
         Button scaleB = btn("Pixels: 2x");
+        hdEditB = btn("💎 HD: ON");
         enhanceBtn = btn("✨ ENHANCE KARO");
-        row3.addView(scaleB); row3.addView(enhanceBtn);
+        row3.addView(scaleB); row3.addView(hdEditB); row3.addView(enhanceBtn);
+        hdEditB.setOnClickListener(v -> {
+            hdMode = !hdMode;
+            hdEditB.setText(hdMode ? "💎 HD: ON" : "HD: OFF");
+        });
         editScreen.addView(row3);
         scaleText = label("2x = chaugune pixels. 3x par file badi hogi, phone slow ho sakta hai.",
                 12, 0xFF78909C);
@@ -328,7 +341,10 @@ public class MainActivity extends Activity {
                             progress.setProgress(pct);
                             stageText.setText(pct + "% — " + stage);
                         });
-                Bitmap out = fusedBase != null
+                Bitmap out = hdMode
+                        ? HdEngine.enhance(fusedBase != null ? fusedBase : src, fusedScene,
+                                mode, strength, scale, fusedBase != null, prog, 0)
+                        : fusedBase != null
                         ? Computational.finish(fusedBase, fusedScene, mode, strength, scale, prog, 60)
                         : Enhancer.enhance(src, mode, strength, scale, prog);
                 ui.post(() -> {
@@ -709,7 +725,9 @@ public class MainActivity extends Activity {
                     original = r.reference;
                     compare.before = r.reference; compare.after = null; compare.invalidate();
                 });
-                Bitmap out = Computational.finish(r.fused, r.scene, mode, strength, 1, prog, 62);
+                Bitmap out = hdMode
+                        ? HdEngine.enhance(r.fused, r.scene, mode, strength, scale, true, prog, 62)
+                        : Computational.finish(r.fused, r.scene, mode, strength, 1, prog, 62);
                 ui.post(() -> {
                     busy = false;
                     fusedBase = r.fused; fusedScene = r.scene; fusedReport = r.report;
@@ -719,7 +737,7 @@ public class MainActivity extends Activity {
                             + String.format(Locale.US, "Single frame: %d × %d  →  Fused: %d × %d\n",
                                     r.reference.getWidth(), r.reference.getHeight(),
                                     out.getWidth(), out.getHeight())
-                            + "Ungli ghumakar before/after dekho. Zyada pixels chahiye to Pixels 2x karke Enhance dabao.");
+                            + (hdMode ? "HD Mode lag gaya hai — ungli ghumakar before/after dekho, zoom karke detail check karo." : "Ungli ghumakar before/after dekho. Zyada pixels chahiye to Pixels 2x karke Enhance dabao."));
                 });
             } catch (OutOfMemoryError e) {
                 ui.post(() -> {
@@ -747,6 +765,11 @@ public class MainActivity extends Activity {
                         + "Bilateral filter se shadows upar, highlights safe — iPhone wala balanced look.\n\n"
                         + "4. COLOR SCIENCE\n"
                         + "S-curve, warm tones, skin-safe vibrance, highlight rolloff.\n\n"
+                        + "5. HD MODE (v3) — NON-LOCAL MEANS (Buades et al. 2005) + GUIDED FILTER (He et al. 2013)\n"
+                        + "Har pixel apne jaise patches se average hota hai: grain khatm, edges safe. Color noise alag saaf, "
+                        + "phir multi-scale detail halo-bina sharp, skin protected, Lanczos upscale.\n\n"
+                        + "Neural AI (ESRGAN) kyu nahi? Official TFLite ESRGAN 50x50 tile par ~0.6 sec leta hai — ek photo me "
+                        + "hazaar se zyada tile, matlab minutes aur seams. Fake AI label lagane se accha hai jo sach me chale wahi dena.\n\n"
                         + "Sach baat: sensor aur lens tumhare phone ke hi hain — chhota sensor literally iPhone nahi ban sakta. "
                         + "Lekin noise, dynamic range aur color me ye single photo se bahut aage hai. "
                         + "Haath steady rakhoge to result sabse best aayega; hilti hui scene me fusion kam kaam karega.")

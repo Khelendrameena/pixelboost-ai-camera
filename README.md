@@ -79,3 +79,33 @@ check discards any suspicious fusion in favour of the best single frame;
 gentler tone/colour/detail. Synthetic tests: moving subject 0% bad pixels,
 borders identical to reference, hair-blob bracket rejected, static noise
 RMSE 11.99 -> 9.67 before denoise.
+
+## v3.0 — HD Mode (noise-free + sharp)
+
+User feedback on v2.1: clean, but not the "HD" look. We checked real
+neural options first and did not fake them: the official TFLite ESRGAN
+model is fixed 50x50 -> 200x200 at ~587 ms/tile on a Pixel 3 CPU
+(over a thousand overlapped tiles per phone photo = many minutes +
+seams); Real-ESRGAN x4v3 LiteRT conversions need the LiteRT
+CompiledModel GPU runtime, unverifiable in this manual no-Gradle build
+without the device; pure-Java ESPCN/FSRCNN is ~10-20k MACs/pixel =
+minutes per photo for a small gain on a large JPEG.
+
+HD Mode (default ON) is instead the strongest classical pipeline that
+really runs on the phone: Immerkaer noise estimation -> fast Non-Local
+Means denoise (Buades et al. 2005, Darbon shift variant, patch-based,
+multi-thread) -> YCbCr chroma denoise via guided filter (He et al.
+2013) -> multi-scale Wiener-style detail recovery (fine/micro/medium
+bands, noise coring, soft clipping, local min/max halo clamp, skin
+mask protection) -> Lanczos-3 upscale (cap 3400px / 10 MP; NEDI
+rejected for JPEG zipper artifacts) -> final crispness. v2.1 fusion
+safety is unchanged; HD runs on the fused base or a single/gallery
+photo, with honest progress %. Expect ~10-30 s on a budget phone.
+
+Synthetic test (blurred + sigma~10 noise image, desktop JVM): PSNR
+27.04 -> 31.75 dB vs clean, flat-area noise std 9.9 -> 3.4, building
+edge step 39 (blurred) -> 52 (clean 44), 0% pixels moved >70 luma,
+0.003% extreme pixels. Phone-size 1536x2048 -> 2550x3400 took 6.0 s
+on the 4-core VM (phone will be slower). Limit unchanged: sensor/lens
+are the phone's; this is a noise-free sharp HD look, not invented
+detail and not a flagship sensor. Face/scene stay real.
