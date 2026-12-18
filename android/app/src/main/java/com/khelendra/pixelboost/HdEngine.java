@@ -58,6 +58,14 @@ public class HdEngine {
     public static Bitmap enhance(Bitmap base, String scene, int mode, float strength,
                                  int scale, boolean fused, Enhancer.Progress p,
                                  int startPct) {
+        return enhance(base, scene, mode, strength, scale, fused, p, startPct,
+                GradeEngine.NATURAL, 0.9f);
+    }
+
+    /** scale: 1/2/3 = multiplier, 4 = 4K (3840 long edge, memory capped). */
+    public static Bitmap enhance(Bitmap base, String scene, int mode, float strength,
+                                 int scale, boolean fused, Enhancer.Progress p,
+                                 int startPct, int look, float lookStrength) {
         // Working cap: NLM is the expensive step. 2048 long edge keeps a
         // Redmi in the ~10-30 s range and memory safe; the upscale step
         // brings the pixel count back up.
@@ -76,22 +84,35 @@ public class HdEngine {
         prog(p, startPct, 100, 0.02f, "HD Mode: light + color theek kar raha hai…");
         if (!fused) Enhancer.autoTone(px, mode, strength);
         Computational.localToneMap(px, w, h, mode == Enhancer.NIGHT ? "Night" : scene, strength);
-        Computational.colorScience(px, w, h, strength);
+        // graded looks bring their own colour; stacking iPhone colour
+        // science under a teal-orange grade just muddies both
+        if (look == GradeEngine.NATURAL || look == GradeEngine.AUTO)
+            Computational.colorScience(px, w, h, strength);
         if (mode == Enhancer.PORTRAIT) {
             int[] bs = Enhancer.blurredPixels(px, w, h, 4);
             Enhancer.skinSmooth(px, bs, 0.22f * strength);
         }
 
         float factor = 1f;
-        if (scale > 1) {
+        if (scale == 4) {
+            // 4K: 3840 long edge. 4:3 = 3840x2880 = 11.1 MP, capped at
+            // 11.5 MP so the float planes stay survivable with largeHeap.
+            factor = 3840f / Math.max(w, h);
+            double mp = (w * (double) factor) * (h * (double) factor) / 1e6;
+            if (mp > 11.5) factor *= (float) Math.sqrt(11.5 / mp);
+            if (factor < 1.05f) factor = 1f;
+        } else if (scale > 1) {
             factor = Math.min(2f, 3400f / Math.max(w, h));
             double mp = (w * (double) factor) * (h * (double) factor) / 1e6;
             if (mp > 10.0) factor *= (float) Math.sqrt(10.0 / mp);
             if (factor < 1.05f) factor = 1f;
         }
         final int s0 = startPct + (100 - startPct) / 10;
+        final boolean graded = look != GradeEngine.NATURAL && look != GradeEngine.AUTO;
+        final int hdEnd = graded ? s0 + (100 - s0) * 82 / 100 : 100;
         Result r = process(px, w, h, strength, factor,
-                (pct, stage) -> prog(p, s0, 100, pct / 100f, stage));
+                (pct, stage) -> prog(p, s0, hdEnd, pct / 100f, stage));
+        if (graded) GradeEngine.apply(r.px, r.w, r.h, look, lookStrength, p, hdEnd, 99);
         Bitmap out = Bitmap.createBitmap(r.w, r.h, Bitmap.Config.ARGB_8888);
         out.setPixels(r.px, 0, r.w, 0, 0, r.w, r.h);
         if (p != null) p.on(100, "HD ho gaya ✓ (noise σ≈" + Math.round(r.sigma) + " saaf kiya)");

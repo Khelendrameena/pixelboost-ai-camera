@@ -69,12 +69,12 @@ public class MainActivity extends Activity {
 
     private TextureView preview;
     private OverlayView overlay;
-    private TextView status, info, stageText, modeText, scaleText;
+    private TextView status, info, stageText, modeText, scaleText, lookText;
     private LinearLayout cameraScreen, editScreen;
     private CompareView compare;
     private ProgressBar progress;
-    private SeekBar strengthBar;
-    private Button enhanceBtn, hdEditB;
+    private SeekBar strengthBar, lookBar;
+    private Button enhanceBtn, hdEditB, lookCamB;
 
     private CameraDevice camera;
     private CameraCaptureSession session;
@@ -88,7 +88,9 @@ public class MainActivity extends Activity {
 
     private Bitmap original, enhanced;
     private Uri savedUri;
-    private int mode = Enhancer.AUTO, scale = 2;
+    private int mode = Enhancer.AUTO, scale = 4; // 4 = 4K (3840)
+    private int look = GradeEngine.AUTO;
+    private boolean sourceFront = false;
     private final String[] modeNames = {"Auto", "Portrait", "Night", "Detail"};
     private boolean busy = false;
     // v2 computational photography
@@ -167,6 +169,12 @@ public class MainActivity extends Activity {
                     : "HD Mode: OFF (fast, halka enhance)");
             if (hdEditB != null) hdEditB.setText(hdMode ? "💎 HD: ON" : "HD: OFF");
         });
+        lookCamB = btn("🎨 Look: Auto (back = 🎬 Cinematic 4K, selfie = 🤳 Clean Portrait)");
+        cameraScreen.addView(lookCamB);
+        lookCamB.setOnClickListener(v -> {
+            look = (look + 1) % 5;
+            updateLookText();
+        });
         cameraScreen.addView(row0);
         ipB.setOnClickListener(v -> {
             iphoneMode = !iphoneMode;
@@ -237,13 +245,31 @@ public class MainActivity extends Activity {
         editScreen.addView(modes);
         modeText = label("", 14, 0xFF2DFF8F);
         editScreen.addView(modeText);
+        LinearLayout looks1 = new LinearLayout(this);
+        LinearLayout looks2 = new LinearLayout(this);
+        String[] lookNames = {"Auto look", "🎬 Cinematic 4K", "🌅 Vivid Travel",
+                "🤳 Clean Portrait", "Natural"};
+        for (int i = 0; i < 5; i++) {
+            final int lk = i;
+            Button b = btn(lookNames[i]);
+            b.setOnClickListener(v -> { look = lk; updateLookText(); });
+            (i < 3 ? looks1 : looks2).addView(b);
+        }
+        editScreen.addView(looks1);
+        editScreen.addView(looks2);
+        lookText = label("", 14, 0xFFFFC857);
+        editScreen.addView(lookText);
+        editScreen.addView(label("Look strength (grade kitna tagda)", 12, 0xFF78909C));
+        lookBar = new SeekBar(this);
+        lookBar.setMax(100); lookBar.setProgress(90);
+        editScreen.addView(lookBar);
         editScreen.addView(label("Enhance strength", 12, 0xFF78909C));
         strengthBar = new SeekBar(this);
         strengthBar.setMax(100); strengthBar.setProgress(70);
         editScreen.addView(strengthBar);
 
         LinearLayout row3 = new LinearLayout(this);
-        Button scaleB = btn("Pixels: 2x");
+        Button scaleB = btn("Pixels: 4K");
         hdEditB = btn("💎 HD: ON");
         enhanceBtn = btn("✨ ENHANCE KARO");
         row3.addView(scaleB); row3.addView(hdEditB); row3.addView(enhanceBtn);
@@ -252,12 +278,12 @@ public class MainActivity extends Activity {
             hdEditB.setText(hdMode ? "💎 HD: ON" : "HD: OFF");
         });
         editScreen.addView(row3);
-        scaleText = label("2x = chaugune pixels. 3x par file badi hogi, phone slow ho sakta hai.",
+        scaleText = label("4K = 3840 long edge (HD Mode me). File badi hogi, time/memory zyada lagega — memory error aaye to 2x kar lena.",
                 12, 0xFF78909C);
         editScreen.addView(scaleText);
         scaleB.setOnClickListener(v -> {
-            scale = scale == 2 ? 3 : scale == 3 ? 1 : 2;
-            scaleB.setText("Pixels: " + scale + "x");
+            scale = scale == 4 ? 2 : scale == 2 ? 3 : scale == 3 ? 1 : 4;
+            scaleB.setText(scale == 4 ? "Pixels: 4K" : "Pixels: " + scale + "x");
         });
         enhanceBtn.setOnClickListener(v -> runEnhance());
 
@@ -279,9 +305,11 @@ public class MainActivity extends Activity {
 
         editScreen.addView(label("Sach baat: ye app sharpness, light aur color sudhaarta hai aur pixels badhata hai — "
                 + "lekin jo detail kamzor camera ne capture hi nahi ki, wo invent nahi kar sakta. "
-                + "Isiliye chehra aur scene 100% real rehte hain, koi fake AI chehra nahi banta.",
+                + "Isiliye chehra aur scene 100% real rehte hain, koi fake AI chehra nahi banta. "
+                + "Look (Cinematic/Vivid) sirf color ka mood badalta hai — wahi grading jo 4K wallpaper wali photo me hoti hai, insaan nahi badalta. Skin ka rang lock rakha hai.",
                 12, 0xFF78909C));
         updateModeText();
+        updateLookText();
 
         ScrollView editScroll = new ScrollView(this);
         editScroll.addView(editScreen);
@@ -306,6 +334,31 @@ public class MainActivity extends Activity {
                 "Night — andhere wali photo roshan + noise kam",
                 "Detail — document/text, zyada sharp"};
         modeText.setText("Mode: " + d[mode]);
+    }
+
+    private void updateLookText() {
+        String[] d = {"Auto — back camera par 🎬 Cinematic 4K, selfie par 🤳 Clean Portrait",
+                "🎬 Cinematic 4K — teal-orange, deep contrast, dehaze (wallpaper wala look)",
+                "🌅 Vivid Travel — saaf saturated rang, travel photo jaisa",
+                "🤳 Clean Portrait — natural skin, soft light, selfie ke liye",
+                "Natural — v3 wala look, koi grade nahi"};
+        if (lookText != null) lookText.setText("Look: " + d[look]);
+        if (lookCamB != null) lookCamB.setText("🎨 Look: " + d[look]);
+    }
+
+    private float lookStrength() {
+        return lookBar == null ? 0.9f : lookBar.getProgress() / 100f;
+    }
+
+    /** Grade a finished bitmap (non-HD path; HD grades inside HdEngine). */
+    private Bitmap gradeBitmap(Bitmap bmp, int resolvedLook, Enhancer.Progress prog) {
+        if (resolvedLook == GradeEngine.NATURAL) return bmp;
+        int w = bmp.getWidth(), h = bmp.getHeight();
+        int[] px = Computational.pixels(bmp);
+        GradeEngine.apply(px, w, h, resolvedLook, lookStrength(), prog, 92, 99);
+        Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        out.setPixels(px, 0, w, 0, 0, w, h);
+        return out;
     }
 
     private void showCamera() {
@@ -341,12 +394,16 @@ public class MainActivity extends Activity {
                             progress.setProgress(pct);
                             stageText.setText(pct + "% — " + stage);
                         });
+                final int resolved = GradeEngine.resolve(look, sourceFront);
                 Bitmap out = hdMode
                         ? HdEngine.enhance(fusedBase != null ? fusedBase : src, fusedScene,
-                                mode, strength, scale, fusedBase != null, prog, 0)
-                        : fusedBase != null
-                        ? Computational.finish(fusedBase, fusedScene, mode, strength, scale, prog, 60)
-                        : Enhancer.enhance(src, mode, strength, scale, prog);
+                                mode, strength, scale, fusedBase != null, prog, 0,
+                                resolved, lookStrength())
+                        : gradeBitmap(fusedBase != null
+                                ? Computational.finish(fusedBase, fusedScene, mode, strength,
+                                        scale == 4 ? 2 : scale, prog, 60)
+                                : Enhancer.enhance(src, mode, strength,
+                                        scale == 4 ? 2 : scale, prog), resolved, prog);
                 ui.post(() -> {
                     busy = false;
                     enhanced = out; savedUri = null;
@@ -419,6 +476,7 @@ public class MainActivity extends Activity {
                 InputStream in = getContentResolver().openInputStream(data.getData());
                 byte[] bytes = readAll(in);
                 Bitmap bmp = decodeRotated(bytes);
+                sourceFront = false; // gallery: landscape default, look badal sakte ho
                 if (bmp != null) showEdit(bmp);
             } catch (Exception e) { toast("Photo khuli nahi: " + e.getMessage()); }
         }
@@ -502,6 +560,7 @@ public class MainActivity extends Activity {
                     return;
                 }
                 Bitmap bmp = decodeRotated(bytes);
+                sourceFront = front;
                 if (bmp != null) ui.post(() -> showEdit(bmp));
             }, camHandler);
             cm.openCamera(id, new CameraDevice.StateCallback() {
@@ -725,9 +784,13 @@ public class MainActivity extends Activity {
                     original = r.reference;
                     compare.before = r.reference; compare.after = null; compare.invalidate();
                 });
+                sourceFront = capturingFront;
+                final int resolved = GradeEngine.resolve(look, capturingFront);
                 Bitmap out = hdMode
-                        ? HdEngine.enhance(r.fused, r.scene, mode, strength, scale, true, prog, 62)
-                        : Computational.finish(r.fused, r.scene, mode, strength, 1, prog, 62);
+                        ? HdEngine.enhance(r.fused, r.scene, mode, strength, scale, true, prog, 62,
+                                resolved, lookStrength())
+                        : gradeBitmap(Computational.finish(r.fused, r.scene, mode, strength, 1, prog, 62),
+                                resolved, prog);
                 ui.post(() -> {
                     busy = false;
                     fusedBase = r.fused; fusedScene = r.scene; fusedReport = r.report;
@@ -768,6 +831,11 @@ public class MainActivity extends Activity {
                         + "5. HD MODE (v3) — NON-LOCAL MEANS (Buades et al. 2005) + GUIDED FILTER (He et al. 2013)\n"
                         + "Har pixel apne jaise patches se average hota hai: grain khatm, edges safe. Color noise alag saaf, "
                         + "phir multi-scale detail halo-bina sharp, skin protected, Lanczos upscale.\n\n"
+                        + "6. LOOKS / COLOR GRADING (v3.1)\n"
+                        + "Wo 4K wallpaper wali teal-orange photo AI nahi hai — grading hai: 33^3 3D LUT, "
+                        + "HSL me blue->teal, orange rich, deep S-curve, dark-channel dehaze (He et al. 2009), "
+                        + "clarity, vignette. Skin ka hue lock hai taaki chehra orange/teal na ho. "
+                        + "Selfie par Auto look khud Clean Portrait ho jata hai.\n\n"
                         + "Neural AI (ESRGAN) kyu nahi? Official TFLite ESRGAN 50x50 tile par ~0.6 sec leta hai — ek photo me "
                         + "hazaar se zyada tile, matlab minutes aur seams. Fake AI label lagane se accha hai jo sach me chale wahi dena.\n\n"
                         + "Sach baat: sensor aur lens tumhare phone ke hi hain — chhota sensor literally iPhone nahi ban sakta. "

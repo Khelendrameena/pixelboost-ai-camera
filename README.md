@@ -109,3 +109,33 @@ edge step 39 (blurred) -> 52 (clean 44), 0% pixels moved >70 luma,
 on the 4-core VM (phone will be slower). Limit unchanged: sensor/lens
 are the phone's; this is a noise-free sharp HD look, not invented
 detail and not a flagship sensor. Face/scene stay real.
+
+## v3.1 — Look presets (colour grading, the "4K wallpaper" look)
+
+The dramatic teal-lake / orange-foliage reference photo is mostly a
+**grade**, not AI: teal-orange split toning, targeted HSL (blues pushed
+to teal and deepened, oranges enriched, greens toward teal, yellows
+toward orange), deep S-curve with slightly crushed blacks and highlight
+rolloff, dark-channel dehaze (He et al. 2009, gentled and skin-aware),
+clarity/texture and a vignette. Baked into a real 33^3 3D LUT per look,
+trilinear interpolation, multi-threaded.
+
+Looks: **🎬 Cinematic 4K** (reference match), **🌅 Vivid Travel**,
+**🤳 Clean Portrait**, **Natural** (v3), plus **Auto** — back camera
+defaults to Cinematic, selfie to Clean Portrait. Look-strength slider
+blends the grade. Skin hue is locked in every look (skin lives in the
+orange band; a naive teal-orange grade turns people orange). 4K output
+option: 3840 long edge, 11.5 MP memory cap.
+
+Synthetic tests (hazy landscape, Cinematic at 90%): sky saturation
+0.22 → 0.43 and hue 219° → 202° (teal), lake 0.46 → 0.82, foliage
+0.48 → 0.61 with hue kept, texture gradient x2.1, **0.000% black or
+white clipping**, full-pipeline skin patch hue moved only **+0.7°**.
+First tuning pass was far too aggressive (saturation 0.98, orange skin)
+and was caught by these tests before shipping.
+
+Neural AI still not used, for the v3.0 reasons: official TFLite ESRGAN
+is 50x50 tiles at ~0.6 s each — over a thousand tiles, minutes per
+photo, plus seams. Grading is what the reference actually is. The grade
+changes colour mood only; person and scene stay real, and a weak sensor
+still cannot invent detail it never captured.
